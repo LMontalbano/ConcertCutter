@@ -49,9 +49,11 @@
 
   const tracks = $derived(session.state?.tracks ?? [])
   let choice = $state<ExportChoice>({ ...(session.state?.export as ExportChoice) })
-  let picked = $state<Set<number>>(
-    new Set(session.state?.export.selection ?? (session.state?.tracks ?? []).map((t) => t.number)),
-  )
+  function initialSelection(): Set<number> {
+    const saved = session.state?.export.selection
+    return new Set(tracks.map((track) => track.number).filter((n) => !saved || saved.includes(n)))
+  }
+  let picked = $state(initialSelection())
   let conflict = $state<{
     target: string
     proposed: string
@@ -132,9 +134,7 @@
         session.note(t('ui.export_stopped_the_previous_export_was_preserved'))
         return
       }
-      const written = (done.result as { dir?: string })?.dir ?? target
-      session.note(t('ui.export_complete_value', { p0: written }))
-      await session.refresh()
+      await session.exportComplete(done, target)
     } catch (failure) {
       onBusy(null)
       refused = message(failure)

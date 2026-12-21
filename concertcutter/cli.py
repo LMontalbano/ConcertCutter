@@ -206,7 +206,7 @@ def _load_features(args) -> SpectralFeatures | None:
     return feats
 
 
-def _selection(text: str | None, total: int) -> tuple[int, ...] | None:
+def _selection(text: str | None, available: set[int]) -> tuple[int, ...] | None:
     """Lit « 1,4,7 » ou « 3-9 » en numéros de morceaux. None si rien n'est demandé.
 
     Les numéros hors du concert sont refusés plutôt qu'ignorés : demander la
@@ -228,11 +228,11 @@ def _selection(text: str | None, total: int) -> tuple[int, ...] | None:
         except ValueError:
             raise SystemExit(
                 f"--only : « {piece} » n'est pas un numéro de morceau.")
-    outside = sorted({number for number in numbers if not 1 <= number <= total})
+    outside = sorted(set(numbers) - available)
     if outside:
         raise SystemExit(
-            f"--only : le concert compte {total} morceaux, "
-            f"{', '.join(str(number) for number in outside)} n'existe pas.")
+            f"--only : numéro(s) de morceau absent(s) du concert — "
+            f"{', '.join(str(number) for number in outside)}.")
     if not numbers:
         raise SystemExit("--only : aucun morceau désigné.")
     return tuple(sorted(set(numbers)))
@@ -313,7 +313,7 @@ def _do_render(analysis: Analysis, args) -> None:
         video_full=wants_video and args.video in ("album", "les-deux"),
         video_tracks=wants_video and args.video in ("pistes", "les-deux"),
         video_image=str(args.video_image) if wants_video else None,
-        selection=_selection(args.only, len(analysis.tracks)),
+        selection=_selection(args.only, {track.number for track in analysis.tracks}),
     )
 
     # `-d` désigne l'emplacement ; le concert reçoit son propre dossier dedans.
@@ -351,11 +351,13 @@ def _do_render(analysis: Analysis, args) -> None:
         print(f"Vidéos ({len(result['videos'])}) dans : "
               f"{Path(result['out_dir']) / VIDEO_DIR}")
 
+    for warning in result["warnings"]:
+        print(f"\n[!] {warning}", file=sys.stderr)
     hot = [t for t in result["tracks"] if t["peak"] >= 0.999]
     if hot:
         print(
             f"\n[!] {len(hot)} piste(s) atteignent le plein échelle — "
-            "écrêtage déjà présent dans la source.",
+            "vérifiez les crêtes de la source.",
             file=sys.stderr,
         )
 

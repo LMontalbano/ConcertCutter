@@ -33,6 +33,7 @@ from ..detect_hmm import HmmParams, analyze, refine_boundary
 from ..history import History
 from ..render import (
     ExportConflict, RenderParams, check_output, concert_dir, render, unique_dir,
+    validate_source,
 )
 from ..segment import MUSIC, Analysis
 from ..spectral import SpectralFeatures, extract
@@ -122,6 +123,7 @@ class Session:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self.source: Path | None = None
+        self.audio_id = 0
         self.analysis: Analysis | None = None
         self.features: SpectralFeatures | None = None
         # L'enveloppe est tenue à part des descripteurs : ceux-ci ne sortent
@@ -138,6 +140,7 @@ class Session:
         self.export = dict(DEFAULT_EXPORT)
         self.warnings: list[str] = []
         self.saved = ""
+        self._save_state = "idle"
         # Les fonds vidéo que l'utilisateur a effectivement désignés. Les
         # afficher en vignette demande de les servir au navigateur, et servir
         # un chemin quelconque rouvrirait la lecture de disque que le jeton
@@ -149,6 +152,13 @@ class Session:
         self._peaks_cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
 
     # -- ouverture ---------------------------------------------------------
+
+    def audio_source(self, audio_id: str | None) -> Path | None:
+        """Une requête tardive du lecteur précédent ne doit pas recevoir le nouveau WAV."""
+        with self._lock:
+            if audio_id is not None and audio_id != str(self.audio_id):
+                return None
+            return self.source
 
     def open(self, path: str | Path, job: Job | None = None,
              source: str | Path | None = None) -> None:
@@ -162,6 +172,9 @@ class Session:
         if not path.exists():
             raise SessionError(Message('server.file_not_found_value', p0=str(path)))
         if path.suffix.lower() == ".json" or path.name.endswith(project.SUFFIX):
+            # La reprise demandée peut être précisément le fichier à écrire.
+            with self._lock:
+                self._flush_changes()
             self._open_project(path, job, source)
         else:
             self._open_source(path, None, job)
@@ -178,40 +191,44 @@ class Session:
         # Une relocalisation ne change pas seulement le lecteur : la source
         # sérialisée dans l'analyse est celle que le rendu relira ensuite.
         found.analysis.source = str(wav.resolve())
-        self._open_source(wav, found.analysis, job)
-        with self._lock:
-            self._apply_settings(found.settings)
-            self._apply_export(found.export)
-            self.saved = found.saved
+        self._open_source(wav, found, job)
 
-    def _open_source(self, path: Path, analysis: Analysis | None,
+    def _open_source(self, path: Path, work: project.Project | None,
                      job: Job | None) -> None:
         info = probe(path)
+        analysis = work.analysis if work else None
+        if analysis is not None:
+            try:
+                validate_source(analysis.tracks, info.duration)
+            except ValueError as failure:
+                raise SessionError(error_message(failure)) from failure
+        if job is not None:
+            job.phase = Message('server.importing')
+        # Ne remplacer la séance que lorsque le nouveau WAV est lisible.
+        levels, fps = envelope(path)
         with self._lock:
+            self._flush_changes()
+            if self.source is not None or work is not None:
+                # Préserver seulement les options choisies avant le premier import.
+                self.settings = dict(DEFAULT_SETTINGS)
+            self.audio_id += 1
             self.source = path
             self.samplerate = info.samplerate
             self.channels = info.channels
             self.duration = info.duration
             self.analysis = analysis
             self.features = None
-            self.levels = np.zeros(0)
+            self.levels, self.levels_fps = levels, fps
             self._peaks_cache.clear()
             self.warnings = []
             self.history.clear()
             self.saved = ""
-            if analysis is not None:
-                analysis.assign_numbers()
-
-        if job is not None:
-            job.phase = Message('server.importing')
-        levels, fps = envelope(path)
-        with self._lock:
-            # Un autre fichier a pu être ouvert pendant les cinq secondes de
-            # lecture : on ne pose l'enveloppe que si elle est encore celle du
-            # concert affiché.
-            if self.source == path:
-                self.levels = levels
-                self.levels_fps = fps
+            self.export = dict(DEFAULT_EXPORT)
+            self.allowed_images.clear()
+            if work is not None:
+                self._apply_settings(work.settings)
+                self._apply_export(work.export)
+                self.saved = work.saved
 
     # -- analyse -----------------------------------------------------------
 
@@ -225,12 +242,12 @@ class Session:
         )
 
     def analyze(self, job: Job) -> dict:
-        source = self.source
+        with self._lock:
+            source, audio_id = self.source, self.audio_id
+            features = self.features
+            params = self.params()
         if source is None:
             raise SessionError(Message('server.no_recording_is_open'))
-        params = self.params()
-
-        features = self.features
         if features is None or abs(features.fps - 1.0 / params.frame_s) > 1e-6:
             job.phase = Message('server.extracting_audio_features')
             features = extract(source, frame_s=params.frame_s)
@@ -238,7 +255,7 @@ class Session:
         found = analyze(source, params, features=features)
 
         with self._lock:
-            if self.source != source:
+            if self.audio_id != audio_id:
                 raise SessionError(Message('server.the_concert_changed_during_analysis'))
             self.analysis = found
             self.features = features
@@ -248,7 +265,7 @@ class Session:
             self._peaks_cache.clear()
             self.warnings = list(found.params.get("warnings", []))
             self.history.clear()  # une nouvelle analyse rend l'historique caduc
-        self.touch()
+            self.touch()
         return self.state()
 
     # -- édition -----------------------------------------------------------
@@ -269,7 +286,7 @@ class Session:
             self.history.push(self.analysis.snapshot())
             self.analysis.segments = segments
             self.analysis.assign_numbers()
-        self.touch()
+            self.touch()
         return self.state()
 
     def undo(self) -> dict:
@@ -286,7 +303,7 @@ class Session:
             if state is None:
                 raise SessionError(empty)
             self.analysis.segments = state
-        self.touch()
+            self.touch()
         return self.state()
 
     def refine(self, index: int) -> dict:
@@ -482,12 +499,6 @@ class Session:
             if self.analysis is None:
                 raise SessionError(Message('server.nothing_to_export'))
             analysis = self.analysis
-            # Même exception qu'à la reprise : l'export retient où il a écrit
-            # et avec quoi, pas ce qu'il a écrit. Sans quoi la fenêtre
-            # rouverte juste après recocherait ce qu'on vient d'exporter.
-            self.export.update({key: choice.get(key, self.export.get(key))
-                                for key in DEFAULT_EXPORT
-                                if key not in NOT_REMEMBERED})
         params = self.render_params(choice, analysis, language)
         titles = [track.title for track in analysis.tracks]
         target = Path(choice.get("target") or concert_dir(choice["dir"], analysis))
@@ -503,7 +514,18 @@ class Session:
 
         result = render(analysis, target, titles, params, on_progress=tick,
                         replace=replace, should_stop=job.stop.is_set)
-        self.touch()
+        # Le formulaire audio désactive la vidéo pour cette demande seulement.
+        # Les valeurs de remplissage de l'autre formulaire ne sont pas des choix.
+        with self._lock:
+            if self.analysis is analysis:
+                keys = {"dir"}
+                if params.write_full or params.write_tracks:
+                    keys.update(("selection", "crossfade"))
+                if params.write_video:
+                    keys.update(("image", "images", "video_crossfade", "slide_fade",
+                                 "one_per_track", "video_montage"))
+                self.export.update({key: choice[key] for key in keys if key in choice})
+                self.touch()
         return {"dir": str(target), **{k: v for k, v in result.items()
                                        if isinstance(v, (int, str, list))}}
 
@@ -516,28 +538,51 @@ class Session:
         vingt-cinq fois le même fichier.
         """
         with self._lock:
+            if self.analysis is None or self.source is None:
+                return
             if self._save_timer is not None:
                 self._save_timer.cancel()
-            self._save_timer = threading.Timer(SAVE_DELAY_S, self.save)
-            self._save_timer.daemon = True
-            self._save_timer.start()
+            self._save_state = "pending"
+
+            def deferred() -> None:
+                with self._lock:
+                    if self._save_timer is timer:
+                        self.save()
+
+            timer = threading.Timer(SAVE_DELAY_S, deferred)
+            timer.daemon = True
+            self._save_timer = timer
+            timer.start()
+
+    def _flush_changes(self) -> None:
+        if self._save_state != "idle" and self.save() is None:
+            raise SessionError(Message("server.save_before_open_failed"))
+
+    def save_status(self) -> dict:
+        with self._lock:
+            return {"audioId": self.audio_id, "saved": self.saved,
+                    "saveState": self._save_state}
 
     def save(self) -> Path | None:
+        # Sérialiser la courte écriture JSON avec les éditions et les ouvertures.
         with self._lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
             if self.analysis is None or self.source is None:
                 return None
             work = project.Project(analysis=self.analysis,
                                    settings=dict(self.settings),
                                    export=dict(self.export))
-            path = project.path_for(self.source)
-        try:
-            written = work.write(path)
-        except OSError:
-            return None  # un disque plein ne doit pas arrêter la séance
-        project.prune()
-        with self._lock:
-            self.saved = work.saved or ""
-        return written
+            try:
+                written = work.write(project.path_for(self.source))
+            except OSError:
+                self._save_state = "failed"
+                return None
+            self.saved = work.saved
+            self._save_state = "idle"
+            project.prune()
+            return written
 
     def save_for_restart(self) -> Path | None:
         """Sauvegarde stricte utilisée avant de céder la place à un nouvel exe."""
@@ -643,7 +688,7 @@ class Session:
                 clean[name] = number
         with self._lock:
             self.settings.update(clean)
-        self.touch()
+            self.touch()
         return dict(self.settings)
 
     # -- état ---------------------------------------------------------------
@@ -669,7 +714,7 @@ class Session:
                 "hasFeatures": self.features is not None,
                 "canUndo": self.history.can_undo,
                 "canRedo": self.history.can_redo,
-                "saved": self.saved,
+                **self.save_status(),
                 "settings": dict(self.settings),
                 "export": dict(self.export),
                 "warnings": list(self.warnings),

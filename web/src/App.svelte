@@ -45,6 +45,8 @@
   async function onKey(event: KeyboardEvent): Promise<void> {
     if (
       typing() ||
+      session.exportWarning ||
+      session.problem ||
       session.job ||
       exportChoiceOpen ||
       exportAudioOpen ||
@@ -117,7 +119,6 @@
 
 <audio
   bind:this={audio}
-  src={session.open ? api.audioUrl() : undefined}
   preload="none"
   ontimeupdate={() => session.tick(audio.currentTime)}
   onplay={() => (session.playing = true)}
@@ -165,6 +166,18 @@
 
   {#if session.message}
     <div class="toast">{session.message}</div>
+  {/if}
+
+  {#if session.exportWarning && !session.problem}
+    <div class="veil">
+      <div class="alert" role="alertdialog" aria-label={t('ui.export_warning')}>
+        <b>{t('ui.export_warning')}</b>
+        <p>{session.exportWarning}</p>
+        <div class="issues">
+          <button class="btn" onclick={() => (session.exportWarning = '')}>{t('ui.close')}</button>
+        </div>
+      </div>
+    </div>
   {/if}
 
   {#if session.problem}

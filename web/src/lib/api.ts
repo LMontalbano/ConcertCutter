@@ -90,7 +90,13 @@ export interface ExportChoice {
   video_montage?: VideoMontageConfig | null
 }
 
-export interface State {
+export interface SaveStatus {
+  audioId: number
+  saved: string
+  saveState: 'idle' | 'pending' | 'failed'
+}
+
+export interface State extends SaveStatus {
   source: string
   name: string
   duration: number
@@ -101,7 +107,6 @@ export interface State {
   hasFeatures: boolean
   canUndo: boolean
   canRedo: boolean
-  saved: string
   settings: Settings
   export: ExportChoice
   warnings: string[]
@@ -216,6 +221,7 @@ export const api = {
   navigate: (from: number, to: 'next' | 'previous' | 'section') =>
     call<{ moment: number }>(`/api/navigate?from=${from.toFixed(3)}&to=${to}`),
   save: () => post<{ saved: string; when: string }>('/api/save'),
+  saveStatus: () => call<SaveStatus>('/api/save-status'),
   cancel: (id: string) => call<Job>('/api/cancel', { id }),
   theme: (theme: 'dark' | 'light') => call<{ theme: string }>('/api/theme', { theme }),
   recent: () => call<{ projects: RecentProject[]; dialogs: boolean }>('/api/recent'),
@@ -226,7 +232,7 @@ export const api = {
       `/api/peaks?start=${start.toFixed(3)}&duration=${duration.toFixed(3)}&width=${width}`,
       signal,
     ),
-  audioUrl: () => `/api/audio?token=${encodeURIComponent(TOKEN)}`,
+  audioUrl: (id: number) => `/api/audio?id=${id}&token=${encodeURIComponent(TOKEN)}`,
   /** Vignette d'un fond vidéo. Le serveur ne sert que les images choisies
       dans le sélecteur : c'est ce qui empêche cette route de devenir une
       lecture de disque à travers une simple balise `<img>`. */

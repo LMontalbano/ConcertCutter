@@ -25,7 +25,13 @@
       <div class="meta">
         <span class="mono badge accent">{hms(session.duration)}</span>
         <span class="badge">{t('count.tracks', { count: session.counts.tracks })}</span>
-        {#if saved}
+        {#if session.state?.saveState === 'failed'}
+          <button class="save-error" title={saved} onclick={() => session.retrySave()}>
+            {t('ui.save_retry')}
+          </button>
+        {:else if session.state?.saveState === 'pending'}
+          <span class="saved-status" role="status">{t('ui.save_pending')}</span>
+        {:else if saved}
           <span class="saved-status" title={saved}>
             <span class="dot"></span>
             <span class="saved-text">{saved.toLowerCase()}</span>
@@ -151,6 +157,12 @@
     gap: 5px;
     color: var(--ink-3);
     font-size: 11px;
+  }
+
+  .save-error {
+    color: var(--gap);
+    text-decoration: underline;
+    cursor: pointer;
   }
 
   .dot {

@@ -209,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
             if startup is not None and startup.state != "done":
                 payload["opening"] = startup.payload()
             self._send(payload)
+        elif route == "/api/save-status":
+            self._send(session.save_status())
         elif route == "/api/envelope":
             heights = session.envelope_heights()
             self.send_response(200)
@@ -476,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_audio(self) -> None:
         """Le WAV source, par tranches, tel que `<audio>` le réclame."""
-        source = self.app.session.source
+        source = self.app.session.audio_source(self._query().get("id", [None])[0])
         if source is None or not source.exists():
             self._fail(Message('server.no_recording_is_open'), HTTPStatus.NOT_FOUND)
             return
@@ -498,6 +500,7 @@ class Handler(BaseHTTPRequestHandler):
             last = (stop if stop is not None else size) - 1
             length = last - start + 1
             self.send_header("Content-Type", kind)
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(length))
             if stop is not None:

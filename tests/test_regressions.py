@@ -476,6 +476,22 @@ class HttpTests(unittest.TestCase):
         ), timeout=5) as answer:
             return json.loads(answer.read())
 
+    def test_player_url_changes_and_old_ranges_never_read_the_next_wav(self) -> None:
+        with self.request("/api/state") as answer:
+            first = json.loads(answer.read())["audioId"]
+        second = self.source.with_name("second.wav")
+        make_wav(second, seconds=2)
+        self.app.session.open(second)
+        with self.request("/api/save-status") as answer:
+            current = json.loads(answer.read())["audioId"]
+        self.assertNotEqual(first, current)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request(f"/api/audio?id={first}")
+        self.assertEqual(caught.exception.code, 404)
+        with self.request(f"/api/audio?id={current}", {"Range": "bytes=0-43"}) as answer:
+            self.assertEqual(answer.read(), second.read_bytes()[:44])
+            self.assertEqual(answer.headers["Cache-Control"], "no-store")
+
     def test_suffix_range_returns_last_bytes(self) -> None:
         size = self.source.stat().st_size
         with self.request("/api/audio", {"Range": "bytes=-100"}) as answer:

@@ -90,6 +90,7 @@ class Project:
         scratch.write_text(json.dumps(payload, indent=2, ensure_ascii=False),
                            encoding="utf-8")
         os.replace(scratch, path)
+        self.saved = payload["saved"]
         return path
 
 

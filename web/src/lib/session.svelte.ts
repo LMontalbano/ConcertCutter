@@ -65,6 +65,7 @@ class Session {
   exporting = $state(false)
   message = $state('')
   problem = $state('')
+  exportWarning = $state('')
   missingSource = $state<{ project: string; missing: string } | null>(null)
   job = $state<Job | null>(null)
   dialogs = $state(true)
@@ -76,6 +77,7 @@ class Session {
   private audio: HTMLAudioElement | null = null
   private noteTimer = 0
   private levelsTimer = 0
+  private saveTimer = 0
 
   // -- ce qui se déduit --------------------------------------------------
 
@@ -231,7 +233,20 @@ class Session {
   }
 
   private adopt(found: State): void {
+    if (found.source && found.audioId !== this.state?.audioId) {
+      this.stop()
+      this.playing = false
+      this.selected = this.playhead = this.viewStart = 0
+      this.zoomed = this.pinned = this.framed = false
+      this.envelope = new Float32Array(0)
+      this.montageDraft = null
+      if (this.audio) {
+        this.audio.src = api.audioUrl(found.audioId)
+        this.audio.load()
+      }
+    }
     this.state = found
+    this.watchSave()
     if (!found.source) {
       if (this.screen !== 'options') this.screen = 'empty'
       return
@@ -252,8 +267,34 @@ class Session {
     // *changent de segment*, pas à ceux qui le modifient.
   }
 
+  /** Ne demander que le statut de la révision encore affichée. */
+  private watchSave(): void {
+    window.clearTimeout(this.saveTimer)
+    const state = this.state
+    if (state?.saveState !== 'pending') return
+    this.saveTimer = window.setTimeout(async () => {
+      try {
+        const status = await api.saveStatus()
+        if (state !== this.state || status.audioId !== state.audioId) return
+        Object.assign(state, status)
+      } catch {
+        // Réessayer tant que le serveur n'a pas confirmé l'écriture.
+      }
+      if (state === this.state) this.watchSave()
+    }, 2200)
+  }
+
+  async retrySave(): Promise<void> {
+    await this.run(async () => {
+      await api.save()
+      await this.refresh()
+    })
+  }
+
   private async loadEnvelope(): Promise<void> {
+    const id = this.state?.audioId
     const { data, headers } = await api.envelope()
+    if (this.state?.audioId !== id) return
     this.envelope = data
     this.envelopeFps = Number(headers.get('X-Fps')) || 4
   }
@@ -266,14 +307,6 @@ class Session {
       const started = await api.open(path, kind)
       if ('cancelled' in started && started.cancelled) return
       await this.watch(started as Job)
-      this.envelope = new Float32Array(0)
-      this.stop()
-      this.selected = 0
-      this.playhead = 0
-      this.framed = false
-      // Un montage se compose pour *un* concert : ses plans désignent des
-      // morceaux par numéro, qui ne veulent plus rien dire dans le suivant.
-      this.montageDraft = null
       await this.refresh()
       this.note(t('ui.opened_value', { p0: this.state?.name ?? '' }))
     })
@@ -286,8 +319,6 @@ class Session {
     if (!found.path) return
     await this.run(async () => {
       await this.watch((await api.open(projectPath, 'project', found.path)) as Job)
-      this.envelope = new Float32Array(0)
-      this.framed = false
       await this.refresh()
       this.missingSource = null
       this.problem = ''
@@ -375,8 +406,16 @@ class Session {
     this.loop = null
     this.select(index)
     this.seek(segment.start)
-    void this.audio?.play().catch(() => {
-      /* le navigateur peut refuser avant le premier geste : rien à dire */
+    this.startPlayback()
+  }
+
+  private startPlayback(): void {
+    const id = this.state?.audioId
+    void this.audio?.play().catch((error) => {
+      if (this.state?.audioId === id && error?.name !== 'AbortError') {
+        this.playing = false
+        this.note(t('ui.playback_could_not_start'))
+      }
     })
   }
 
@@ -484,7 +523,7 @@ class Session {
   toggle(): void {
     if (!this.audio) return
     if (this.playing) this.audio.pause()
-    else void this.audio.play().catch(() => this.note(t('ui.playback_could_not_start')))
+    else this.startPlayback()
   }
 
   stop(): void {
@@ -513,7 +552,7 @@ class Session {
     }
     this.loop = index
     this.seek(this.segments[index].start)
-    void this.audio?.play()
+    this.startPlayback()
   }
 
   /** Rappelé par la balise `<audio>` : c'est elle qui donne l'heure.
@@ -536,6 +575,14 @@ class Session {
   }
 
   // -- travaux longs ------------------------------------------------------
+
+  async exportComplete(job: Job, target: string): Promise<void> {
+    const result = job.result as { dir?: string; warnings?: string[] } | null
+    const written = result?.dir ?? target
+    this.exportWarning = result?.warnings?.join('\n') ?? ''
+    this.note(t('ui.export_complete_value', { p0: written }))
+    await this.refresh()
+  }
 
   private async watch(job: Job): Promise<Job> {
     const done = await follow(job, (tick) => {

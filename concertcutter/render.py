@@ -207,13 +207,14 @@ def render(
         staged = root / "new"
         result = _render_into(analysis, staged, titles, params, on_progress,
                               should_stop)
+        check(should_stop)
 
         candidate = root / "complete"
         if out_dir.exists():
             shutil.copytree(out_dir, candidate, copy_function=_link_or_copy)
             for name in previous_export(out_dir):
                 target = candidate / name
-                if target.is_file():
+                if target.is_relative_to(candidate) and ".." not in target.parts and target.is_file():
                     target.unlink()
         else:
             candidate.mkdir()
@@ -222,6 +223,8 @@ def render(
 
         backup = root / "previous"
         moved_previous = False
+        # Dernier point d'arrêt sûr avant les deux renommages indissociables.
+        check(should_stop)
         try:
             if out_dir.exists():
                 os.replace(out_dir, backup)
@@ -318,13 +321,11 @@ def _render_into(
 
     audio_album = (_Album(out_dir / params.audio_name, info, params.crossfade_s)
                    if params.write_full else None)
+    timeline_peak = _MixPeak()
     video_album = None
     if params.video_full:
         if params.audio_clips:
-            montage_path = Path(scratch.name) / params.full_name
-            _timeline_audio(analysis, params.audio_clips, montage_path, info,
-                            params.fade_ms)
-            video_album = _ReadyAlbum(montage_path)
+            video_album = _ReadyAlbum(Path(scratch.name) / params.full_name)
         else:
             video_album = (
                 _Album(Path(scratch.name) / params.full_name, info,
@@ -362,12 +363,16 @@ def _render_into(
         step(target)
 
     try:
+        if isinstance(video_album, _ReadyAlbum):
+            _timeline_audio(analysis, params.audio_clips, video_album.path, info,
+                            params.fade_ms, peak=timeline_peak, should_stop=should_stop)
         for rank, number, start, stop in spans:
             # Avant de lire le morceau suivant, et non après l'avoir écrit :
             # c'est le moment où l'on n'a rien en main, et où s'arrêter ne
             # laisse pas un WAV à moitié rempli dans le dossier de travail.
             check(should_stop)
             audio = read_span(analysis.source, start, stop)
+            check(should_stop)
             audio = _apply_fades(audio, fade_len)
 
             title = _title_for(titles, rank, tracks)
@@ -490,7 +495,14 @@ def _render_into(
 
     _write_manifest(out_dir, analysis, names)
 
+    warnings = []
+    if audio_album is not None:
+        audio_album.peak.warn(params.audio_name, info.samplerate, warnings)
+    if video_album is not None:
+        peak = video_album.peak if isinstance(video_album, _Album) else timeline_peak
+        peak.warn(params.video_name, info.samplerate, warnings)
     return {
+        "warnings": warnings,
         "full": str(audio_album.path) if audio_album is not None else None,
         "cue": str(cue_path) if cue_path else None,
         "tracks": written,
@@ -516,6 +528,9 @@ def _retarget_result(result: dict, staged: Path, target: Path) -> dict:
 
 def _link_or_copy(source: str, target: str) -> str:
     """Crée un lien dur pour préparer le basculement sans doubler les gros WAV."""
+    # Un fichier déjà présent dans le candidat (notamment le manifeste)
+    # peut être un lien dur vers l'ancien export. Ne pas écrire à travers.
+    Path(target).unlink(missing_ok=True)
     try:
         os.link(source, target)
         return target
@@ -774,12 +789,20 @@ def unique_dir(path: str | Path) -> Path:
     return path.with_name(f"{path.name} ({datetime.now():%Y%m%d-%H%M%S})")
 
 
+def validate_source(tracks: list[Segment], duration: float) -> None:
+    """Les bornes des anciens JSON peuvent être arrondies à la milliseconde."""
+    missing = [str(track.number or index + 1) for index, track in enumerate(tracks)
+               if track.start >= duration or track.end > duration + 0.001]
+    if missing:
+        raise ValueError(Message("server.source_too_short", tracks=", ".join(missing)))
+
+
 def _padded_spans(
     analysis: Analysis, params: RenderParams, samplerate: int, total_frames: int
-) -> list[tuple[int, int, int]]:
+) -> list[tuple[int, int, int, int]]:
     """Étend chaque morceau de son amorce et de sa queue, en échantillons.
 
-    Rend des triplets (numéro de piste, premier échantillon, dernier). Le
+    Rend le rang, le numéro de piste, le premier et le dernier échantillon. Le
     numéro voyage avec la plage plutôt que d'être recompté à l'arrivée :
     exporter les morceaux 3, 7 et 12 doit donner « 03 », « 07 » et « 12 », et
     non « 01 », « 02 », « 03 » — un dossier renuméroté ne correspondrait plus
@@ -792,6 +815,7 @@ def _padded_spans(
     qu'il parte à l'export ou non.
     """
     tracks = analysis.tracks
+    validate_source(tracks, total_frames / samplerate)
     pad_start = params.pad_start_s
     pad_end = params.pad_end_s
     wanted = set(params.selection) if params.selection is not None else None
@@ -815,8 +839,11 @@ def _padded_spans(
 
         start_frame = max(0, int(round(start * samplerate)))
         end_frame = min(total_frames, int(round(end * samplerate)))
-        if end_frame > start_frame and (wanted is None or number in wanted):
-            spans.append((index, number, start_frame, end_frame))
+        if wanted is not None and number not in wanted:
+            continue
+        if end_frame <= start_frame:
+            raise ValueError(Message("server.empty_track", number=number))
+        spans.append((index, number, start_frame, end_frame))
     return spans
 
 
@@ -852,6 +879,27 @@ def _on_album(written: list[dict], crossfade_s: float) -> list[dict]:
 
 
 @dataclass
+class _MixPeak:
+    """Crête dans les recouvrements, avant la conversion en PCM."""
+
+    level: float = 1.0
+    frame: int = 0
+
+    def observe(self, mixed: np.ndarray, start: int) -> None:
+        absolute = np.abs(mixed)
+        level = float(absolute.max())
+        if level > self.level:
+            self.level = level
+            self.frame = start + int(absolute.argmax()) // mixed.shape[1]
+
+    def warn(self, name: str, rate: int, warnings: list[Message]) -> None:
+        if self.level > 1.0:
+            warnings.append(Message("server.mix_clipping", name=name,
+                                    time=f"{self.frame / rate:.2f}",
+                                    db=f"{20 * math.log10(self.level):+.2f}"))
+
+
+@dataclass
 class _ReadyAlbum:
     """Audio déjà monté, exposé comme un album au code d'encodage vidéo."""
 
@@ -859,7 +907,8 @@ class _ReadyAlbum:
 
 
 def _timeline_audio(analysis: Analysis, clips: tuple[dict, ...], path: Path,
-                    info=None, edge_ms: float = 0.0) -> Path:
+                    info=None, edge_ms: float = 0.0, *, peak: _MixPeak | None = None,
+                    should_stop: ShouldStop | None = None) -> Path:
     """Écrit l'audio de la timeline, en conservant les espaces entre clips.
 
     Deux clips qui se chevauchent s'enchaînent en fondu : sur toute la durée
@@ -915,6 +964,7 @@ def _timeline_audio(analysis: Analysis, clips: tuple[dict, ...], path: Path,
                       channels=info.channels, subtype=info.subtype,
                       format="WAV") as target:
         for index, (start, frames, first, last) in enumerate(placed):
+            check(should_stop)
             head = overlaps[index - 1] if index else 0
             tail = overlaps[index] if index < len(overlaps) else 0
             audio = _padded(read_span(analysis.source, first, last),
@@ -935,6 +985,8 @@ def _timeline_audio(analysis: Analysis, clips: tuple[dict, ...], path: Path,
 
             if head:
                 audio[:head] += held
+                if peak is not None:
+                    peak.observe(audio[:head], start)
             else:
                 _write_silence(target, start - cursor, info.channels)
             target.write(audio[:frames - tail])
@@ -995,13 +1047,15 @@ class _Album:
         self.crossfade_s = crossfade_s
         self.overlap = max(0, int(round(crossfade_s * info.samplerate)))
         self.tail: np.ndarray | None = None
+        self.peak = _MixPeak()
         self.file = sf.SoundFile(
             str(self.path), mode="w", samplerate=info.samplerate,
             channels=info.channels, subtype=info.subtype,
         )
 
     def add(self, audio: np.ndarray) -> None:
-        body, self.tail = _crossfade(self.tail, audio, self.overlap)
+        body, self.tail = _crossfade(self.tail, audio, self.overlap,
+                                     self.peak, self.file.tell())
         self.file.write(body)
 
     def close(self) -> None:
@@ -1014,7 +1068,8 @@ class _Album:
         self.file = None
 
 
-def _crossfade(tail: np.ndarray | None, audio: np.ndarray, overlap: int):
+def _crossfade(tail: np.ndarray | None, audio: np.ndarray, overlap: int,
+               peak: _MixPeak | None = None, offset: int = 0):
     """Mêle la queue retenue au début du morceau suivant.
 
     Rend deux choses : ce qui peut partir dans l'album tout de suite, et ce
@@ -1039,6 +1094,8 @@ def _crossfade(tail: np.ndarray | None, audio: np.ndarray, overlap: int):
         ramp = np.linspace(0.0, np.pi / 2, span, dtype=np.float32)[:, None]
         audio = audio.copy()
         audio[:span] = tail * np.cos(ramp) + audio[:span] * np.sin(ramp)
+        if peak is not None:
+            peak.observe(audio[:span], offset)
 
     keep = min(overlap, len(audio) // 2)
     if keep == 0:

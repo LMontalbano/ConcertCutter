@@ -997,8 +997,7 @@
     try {
       const done = await follow(job, (tick) => onBusy(tick)); onBusy(null)
       if (done.state === 'cancelled') { session.note(t('ui.export_stopped_the_previous_export_was_preserved')); return }
-      const written = (done.result as { dir?: string })?.dir ?? target
-      session.note(t('ui.export_complete_value', { p0: written })); await session.refresh()
+      await session.exportComplete(done, target)
     } catch (failure) {
       // Ici la fenêtre est partie, et `refused` n'a plus personne pour
       // l'afficher : l'échec doit remonter à l'application, sinon un export
@@ -1024,7 +1023,7 @@
 <svelte:window onkeydown={onKeyDown} />
 {#each players as _, slot}
   <audio bind:this={players[slot]} preload="metadata"
-    src={session.open ? api.audioUrl() : undefined}></audio>
+    src={session.state?.source ? api.audioUrl(session.state.audioId) : undefined}></audio>
 {/each}
 
 <div class="veil" role="presentation">
