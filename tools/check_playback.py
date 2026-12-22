@@ -37,6 +37,25 @@ SCENARIO = """
       ', message=' + document.querySelector('.toast')?.textContent + ')')
   }
   const get = selector => document.querySelector(selector)
+  // Lire le trait réellement dessiné, pas seulement la position du repère.
+  // Deux pixels opaques et deux demi-pixels autour d'un pixel opaque ont
+  // la même opacité totale mais un contraste quadratique différent (#40).
+  function sampleLine(wave, position) {
+    const strip = get('.card .strip')
+    const box = wave.getBoundingClientRect()
+    const x = (position - box.left) * strip.width / box.width
+    const left = Math.floor(x) - 8
+    const row = strip.getContext('2d').getImageData(left, 0, 17, 1).data
+    let mass = 0, energy = 0, moment = 0
+    for (let i = 0; i < row.length / 4; i++) {
+      const alpha = row[4 * i + 3] / 255
+      mass += alpha
+      energy += alpha * alpha
+      moment += alpha * (left + i + .5)
+    }
+    if (!mass || Math.abs(moment / mass - x) > .1) throw Error('Trait absent ou décalé')
+    return energy
+  }
   const report = result => fetch('/api/test-result', {
     method: 'POST', headers: {'X-ConcertCutter-Token': get('meta[name="cc-token"]').content},
     body: JSON.stringify({result}),
@@ -57,23 +76,41 @@ SCENARIO = """
     await openNext()
     await wait(() => get('.listen:not(.thin)'), 'piste B')
     get('.listen:not(.thin)').click()
-    await wait(() => playing(5) && audio.currentTime > 1.15, 'lecture piste B')
-    // Mesurer le déplacement visible dans un WAV court. Une lecture pilotée
+    await wait(() => playing(300) && audio.currentTime > 20.15, 'lecture piste B')
+    // Morceau de quatre minutes sélectionné dans la liste. Une lecture pilotée
     // uniquement par timeupdate ne produit que quelques positions par seconde.
     const knob = get('.bar-wrapper .knob')
     if (get('.bar-wrapper').clientWidth < 50) throw Error('Fenêtre de test trop étroite')
     const markers = [knob, get('.ribbon .playhead'), get('.card .playhead')]
     const positions = () => markers.map(element => element.getBoundingClientRect().left)
-    let previous = positions(), moves = 0, frames = 0
-    const start = performance.now()
-    while (performance.now() - start < 750) {
+    const wave = get('.card canvas:not(.strip)')
+    let lastSpeed = 0, moves = 0, frames = 0
+    const energies = []
+    // Cadrage par défaut avec les marges (270 s), puis 29 s et 4 s.
+    for (const steps of [0, 10, 10]) {
+      const clientX = positions()[2]
+      for (let i = 0; i < steps; i++) {
+        wave.dispatchEvent(new WheelEvent('wheel', {clientX, deltaY: -1, bubbles: true}))
+      }
       await new Promise(requestAnimationFrame)
-      const current = positions()
-      if (current.every((x, i) => x > previous[i])) moves++
-      previous = current
-      frames++
+      let previous = positions(), moving = 0, samples = 0
+      const from = previous[2], start = audio.currentTime
+      const until = performance.now() + 500
+      while (performance.now() < until) {
+        await new Promise(requestAnimationFrame)
+        const current = positions()
+        energies.push(sampleLine(wave, current[2]))
+        if (current.every((x, i) => x > previous[i])) moving++
+        previous = current
+        samples++
+      }
+      if (moving < 4 || moving < samples / 2) throw Error('Lecture saccadée ' + moving + '/' + samples)
+      const speed = (previous[2] - from) / (audio.currentTime - start)
+      if (!(speed > lastSpeed * 1.5)) throw Error('Zoom sans effet sur la vitesse du curseur')
+      lastSpeed = speed
+      moves += moving
+      frames += samples
     }
-    if (moves < 6 || moves < frames / 2) throw Error('Lecture saccadée ' + moves + '/' + frames)
     get('.play-btn').click()
     // pause() change audio.paused immédiatement. Attendre aussi que l'interface
     // ait traité le dernier timeupdate et l'événement pause.
@@ -82,6 +119,13 @@ SCENARIO = """
     await new Promise(requestAnimationFrame)
     await new Promise(requestAnimationFrame)
     if (positions().some((x, i) => x !== pausedAt[i])) throw Error('Le curseur avance pendant la pause')
+    const variation = 1 - Math.min(...energies) / Math.max(...energies)
+    if (!(variation < .02)) throw Error('Contraste instable ' + variation)
+    const target = wave.getBoundingClientRect().left + wave.clientWidth * .6
+    for (const type of ['pointerdown', 'pointerup']) {
+      wave.dispatchEvent(new PointerEvent(type, {clientX: target, bubbles: true}))
+    }
+    await wait(() => Math.abs(positions()[2] - target) < 1, 'déplacement manuel après zoom')
     get('button.title').dispatchEvent(new MouseEvent('dblclick', {bubbles: true}))
     await wait(() => get('input.title'), 'édition du titre')
     const title = get('input.title')
@@ -94,7 +138,8 @@ SCENARIO = """
     await openNext()
     window.dispatchEvent(new KeyboardEvent('keydown', {key: ' '}))
     await wait(() => playing(9), 'retour A au clavier')
-    await report('OK ' + moves + '/' + frames)
+    await report('OK ' + moves + '/' + frames + ' images en mouvement, variation de contraste quadratique ' +
+      (variation * 100).toFixed(2) + '%')
   } catch (e) { await report(String(e)) }
 })()
 """
@@ -149,10 +194,10 @@ def main(browser: str | None) -> None:
         index.write_text(html.replace("</body>", f"<script type='module'>{SCENARIO}</script></body>"),
                          encoding="utf-8")
         a, b = folder / "A.wav", folder / "B.wav"
-        for path, seconds, hz in ((a, 9, 440), (b, 5, 880)):
+        for path, seconds, hz in ((a, 9, 440), (b, 300, 880)):
             sf.write(path, .2 * np.sin(2 * np.pi * hz * np.arange(seconds * 8000) / 8000), 8000)
-        project = Project(Analysis(str(b), 8000, 1, 5, [
-            Segment(0, 1, "gap"), Segment(1, 5, "music", number=1),
+        project = Project(Analysis(str(b), 8000, 1, 300, [
+            Segment(0, 20, "gap"), Segment(20, 260, "music", number=1), Segment(260, 300, "gap"),
         ])).write(folder / "B.ccproj.json")
         httpd, app = server.serve()
         app.session.open(a)
@@ -177,7 +222,7 @@ def main(browser: str | None) -> None:
                 httpd.shutdown()
         if len(results) != 1 or not results[0].startswith("OK "):
             raise AssertionError(results)
-        print(results[0], "images avec déplacement du curseur, pause, sauvegarde et retour A.")
+        print(results[0], "sur trois zooms, pause, déplacement manuel, sauvegarde et retour A.")
 
 
 if __name__ == "__main__":

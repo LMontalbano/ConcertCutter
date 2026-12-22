@@ -14,6 +14,7 @@ export interface Palette {
   handle: string
   handleActive: string
   onHandle: string
+  cursor: string
   halo: string
   veil: string
 }
@@ -33,11 +34,33 @@ export function palette(): Palette {
     handle: read('--handle'),
     handleActive: read('--handle-active') || read('--accent'),
     onHandle: read('--on-ink'),
+    cursor: read('--cursor'),
     halo: read('--cursor-halo') || read('--surface'),
     veil: read('--ribbon-veil'),
   }
   known = { theme, palette: found }
   return found
+}
+
+/** Une seule rangée de pixels physiques, étirée verticalement par le CSS.
+    Une translation ordinaire alterne entre deux pixels opaques et un seul
+    entouré de deux demi-pixels. À faible vitesse cette différence se voit.
+    Chaque bord suit un demi-cosinus sur deux pixels : la somme des opacités
+    et celle de leurs carrés restent constantes pendant le déplacement. */
+export function drawPlayhead(canvas: HTMLCanvasElement, share: number, ratio: number): void {
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  const center = share * canvas.width
+  const core = Math.max(1, Math.round(2 * ratio) - 2) / 2
+  ctx.clearRect(0, 0, canvas.width, 1)
+  ctx.fillStyle = palette().cursor
+  for (let x = Math.floor(center - core - 2); x < center + core + 2; x++) {
+    const distance = Math.abs(x + 0.5 - center) - core
+    if (distance >= 2) continue
+    ctx.globalAlpha = distance <= 0 ? 1 : (1 + Math.cos(distance * Math.PI / 2)) / 2
+    ctx.fillRect(x, 0, 1, 1)
+  }
+  ctx.globalAlpha = 1
 }
 
 /** Cale le canvas sur la densité de l'écran, et rend son contexte. */
