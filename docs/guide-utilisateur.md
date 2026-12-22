@@ -35,8 +35,17 @@ L'écran d'accueil propose trois chemins :
 L'enregistrement n'est pas envoyé sur Internet. Une fois ouvert, sa forme
 d'onde globale apparaît et il peut être écouté avant l'analyse.
 
-Cliquez sur **Analyser** pour détecter les morceaux et les zones à retirer. Les
-options de détection se règlent depuis **Options & Réglages** :
+Cliquez sur **Analyser** pour comparer deux découpages. **Classique**, sélectionné
+par défaut, se base sur le volume. **Spectrale (Preview)** tient aussi compte
+des fréquences et de la stéréo pour distinguer les applaudissements forts des
+passages musicaux calmes.
+
+Cliquez sur **Écart suivant** pour écouter un passage que seule une des méthodes
+propose de retirer. Passez d’une version à l’autre sans déplacer la tête de
+lecture. Le projet garde les retouches de chaque version séparément. L’export
+utilise la version sélectionnée.
+
+Les deux méthodes partagent les paramètres définis dans **Options & Réglages**.
 
 | Réglage | Valeur initiale | Effet |
 |---|---:|---|

@@ -96,7 +96,18 @@ export interface SaveStatus {
   saveState: 'idle' | 'pending' | 'failed'
 }
 
+export type DetectionMethod = 'classic' | 'preview'
+export type Comparison = Record<DetectionMethod, {
+  tracks: number
+  gaps: number
+  removed: number
+}> & {
+  active: DetectionMethod
+  differences: [number, number][]
+}
+
 export interface State extends SaveStatus {
+  comparison?: Comparison
   source: string
   name: string
   duration: number
@@ -203,6 +214,8 @@ export const api = {
   pick: (kind: string, extra: Record<string, unknown> = {}) =>
     call<{ path?: string; paths?: string[] }>('/api/pick', { kind, ...extra }),
   analyze: () => post<Job>('/api/analyze'),
+  selectDetection: (method: DetectionMethod, audioId: number) =>
+    post<State>('/api/detection', { method, audioId }),
   edit: (body: Record<string, unknown>) => call<State>('/api/edit', body),
   undo: () => post<State>('/api/undo'),
   redo: () => post<State>('/api/redo'),

@@ -30,6 +30,20 @@
     void session.boot()
   })
 
+  // timeupdate reste utile en arrière-plan et pour les déplacements en pause.
+  // À l'écran, lire l'horloge du son à chaque image, même après un saut ou
+  // une mise en mémoire tampon, sans extrapoler une position fictive.
+  $effect(() => {
+    if (!session.playing) return
+    function sync(): void {
+      if (audio.paused || audio.ended) return
+      session.tick(audio.currentTime)
+      frame = requestAnimationFrame(sync)
+    }
+    let frame = requestAnimationFrame(sync)
+    return () => cancelAnimationFrame(frame)
+  })
+
   /** Vrai quand le curseur est dans un champ : les raccourcis se taisent. */
   function typing(): boolean {
     const active = document.activeElement
@@ -124,7 +138,10 @@
   onplay={() => (session.playing = true)}
   onpause={() => (session.playing = false)}
   onended={() => (session.playing = false)}
-  onerror={() => session.note(t('ui.the_recording_could_not_be_played'))}
+  onerror={() => {
+    session.playing = false
+    session.note(t('ui.the_recording_could_not_be_played'))
+  }}
 ></audio>
 
 <div class="app">

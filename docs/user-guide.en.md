@@ -33,8 +33,15 @@ The welcome screen offers three ways to start:
 The recording is not uploaded. Once it is open, the overview waveform appears
 and you can listen before running analysis.
 
-Click **Analyze** to detect tracks and sections to remove. Adjust detection
-settings in **Options & Settings**:
+Click **Analyze** to compare two sets of cuts. **Classic**, selected by default,
+uses volume. **Spectral (Preview)** also uses frequency and stereo information
+to distinguish loud applause from quiet music.
+
+Click **Next difference** to review a section that only one method would
+remove. Switch versions without moving the playhead. The project saves edits
+for each version separately. Export uses the selected version.
+
+Both methods share the settings in **Options & Settings**.
 
 | Setting | Initial value | Effect |
 |---|---:|---|

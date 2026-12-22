@@ -10,6 +10,7 @@
   import { hms, duration as spell, trackLabel } from '../lib/format'
   import { paint, palette, silhouette, surface, type Palette } from '../lib/wave'
   import type { Segment } from '../lib/api'
+  import DetectionComparison from './DetectionComparison.svelte'
 
   const THUMB = { width: 88, height: 26 }
 
@@ -80,6 +81,7 @@
 
   $effect(() => {
     const index = session.selected
+    void session.state?.comparison?.active
     const row = rows?.querySelector<HTMLElement>(`[data-rank="${index}"]`)
     if (!row || !rows) return
     const line = row.getBoundingClientRect()
@@ -95,6 +97,9 @@
 </script>
 
 <aside>
+  {#if session.state?.comparison}
+    <DetectionComparison comparison={session.state.comparison} />
+  {:else}
   <header>
     <div class="header-left">
       <span class="label">{t('ui.tracks_segments')}</span>
@@ -112,6 +117,7 @@
       >
     </div>
   </header>
+  {/if}
 
   <div class="rows" bind:this={rows}>
     {#each session.segments as segment (segment.index)}

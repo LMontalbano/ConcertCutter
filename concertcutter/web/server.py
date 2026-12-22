@@ -289,6 +289,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             job = jobs.start("analyze", session.analyze, Message('server.preparing'))
             self._send(job.payload())
+        elif route == "/api/detection":
+            self._send(session.select_detection(body.get("method"), body.get("audioId")))
         elif route == "/api/edit":
             self._send(self._edit(body))
         elif route == "/api/undo":

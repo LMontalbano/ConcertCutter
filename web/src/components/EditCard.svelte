@@ -16,8 +16,9 @@
   import { api } from '../lib/api'
   import { hms, parseTime, tenths, trackLabel } from '../lib/format'
   import {
-    drawCursor, drawHandle, paint, palette, slice, surface, type Palette,
+    drawHandle, paint, palette, slice, surface, type Palette,
   } from '../lib/wave'
+  import Playhead from './Playhead.svelte'
 
   // Une demi-seconde par appui. Le dixième était plus fin que le geste : caler
   // une coupe à l'oreille demande de bouger d'une demi-seconde, et il en
@@ -29,6 +30,7 @@
   let colours: Palette = palette()
   let heights = $state<Float32Array>(new Float32Array(0))
   let width = $state(736)
+  let height = $state(0)
   let dragging = $state<'start' | 'end' | 'playhead' | null>(null)
   let pointer = $state<{ x: number; y: number } | null>(null)
   let gesture: {
@@ -105,10 +107,6 @@
       radius: 8,
     })
 
-    if (session.playhead >= session.viewStart &&
-        session.playhead <= session.viewStart + session.viewSpan) {
-      drawCursor(context, x(session.playhead), height, colours)
-    }
     if (edges.start >= 0) {
       drawHandle(context, x(shown('start')), height, colours, dragging === 'start')
     }
@@ -346,17 +344,18 @@
     void session.theme
     void heights
     void session.segments
-    void session.playhead
     void session.selected
     void preview
     void dragging
     void width
+    void height
     draw()
   })
 
   $effect(() => {
     const observer = new ResizeObserver(() => {
       width = canvas.clientWidth
+      height = canvas.clientHeight
     })
     observer.observe(canvas)
     return () => observer.disconnect()
@@ -436,18 +435,21 @@
       </div>
     </div>
 
-    <canvas
-      bind:this={canvas}
-      style:cursor
-      onpointerdown={onPointerDown}
-      onpointermove={onPointerMove}
-      onpointerleave={() => (pointer = null)}
-      onpointerup={onPointerUp}
-      onpointercancel={onPointerCancel}
-      onlostpointercapture={onPointerCancel}
-      onwheel={onWheel}
-      aria-label={t('ui.detailed_segment_waveform')}
-    ></canvas>
+    <div class="waveform">
+      <canvas
+        bind:this={canvas}
+        style:cursor
+        onpointerdown={onPointerDown}
+        onpointermove={onPointerMove}
+        onpointerleave={() => (pointer = null)}
+        onpointerup={onPointerUp}
+        onpointercancel={onPointerCancel}
+        onlostpointercapture={onPointerCancel}
+        onwheel={onWheel}
+        aria-label={t('ui.detailed_segment_waveform')}
+      ></canvas>
+      <Playhead start={session.viewStart} span={session.viewSpan} detailed />
+    </div>
 
     <div class="tools">
       {#each [['start', t('ui.section_start')], ['end', t('ui.section_end')]] as [edge, label] (edge)}
@@ -637,15 +639,22 @@
     gap: 12px;
   }
 
-  canvas {
-    display: block;
-    width: 100%;
+  .waveform {
+    position: relative;
+    overflow: hidden;
     flex: 1;
     min-height: 180px;
     border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+  }
+
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
     cursor: crosshair;
     touch-action: none;
-    border: 1px solid var(--border-subtle);
   }
 
   .tools {

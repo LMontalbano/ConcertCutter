@@ -18,10 +18,12 @@ from __future__ import annotations
 
 from ..i18n import Message, error_message
 
+import logging
 import math
 import mimetypes
 import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
@@ -29,13 +31,13 @@ import numpy as np
 
 from .. import edits, peaks, project, video
 from ..audio import envelope, probe
-from ..detect_hmm import HmmParams, analyze, refine_boundary
+from ..detect_hmm import PREVIEW_METHOD, HmmParams, analyze, refine_boundary
 from ..history import History
 from ..render import (
     ExportConflict, RenderParams, check_output, concert_dir, render, unique_dir,
     validate_source,
 )
-from ..segment import MUSIC, Analysis
+from ..segment import GAP, MUSIC, Analysis
 from ..spectral import SpectralFeatures, extract
 from .jobs import Job
 
@@ -125,6 +127,9 @@ class Session:
         self.source: Path | None = None
         self.audio_id = 0
         self.analysis: Analysis | None = None
+        self._alternative: Analysis | None = None
+        self._alternative_history = History()
+        self._alternative_export = dict(DEFAULT_EXPORT)
         self.features: SpectralFeatures | None = None
         # L'enveloppe est tenue à part des descripteurs : ceux-ci ne sortent
         # que d'une analyse complète, alors que la forme d'onde doit s'afficher
@@ -191,15 +196,20 @@ class Session:
         # Une relocalisation ne change pas seulement le lecteur : la source
         # sérialisée dans l'analyse est celle que le rendu relira ensuite.
         found.analysis.source = str(wav.resolve())
+        if found.alternative is not None:
+            found.alternative.source = found.analysis.source
         self._open_source(wav, found, job)
 
     def _open_source(self, path: Path, work: project.Project | None,
                      job: Job | None) -> None:
         info = probe(path)
         analysis = work.analysis if work else None
+        alternative = work.alternative if work else None
         if analysis is not None:
             try:
                 validate_source(analysis.tracks, info.duration)
+                if alternative is not None:
+                    validate_source(alternative.tracks, info.duration)
             except ValueError as failure:
                 raise SessionError(error_message(failure)) from failure
         if job is not None:
@@ -217,17 +227,22 @@ class Session:
             self.channels = info.channels
             self.duration = info.duration
             self.analysis = analysis
+            self._alternative = alternative
+            self._alternative_history.clear()
+            self._alternative_export = dict(DEFAULT_EXPORT)
             self.features = None
             self.levels, self.levels_fps = levels, fps
             self._peaks_cache.clear()
-            self.warnings = []
+            self.warnings = list(analysis.params.get("warnings", [])) if analysis else []
             self.history.clear()
             self.saved = ""
             self.export = dict(DEFAULT_EXPORT)
             self.allowed_images.clear()
             if work is not None:
                 self._apply_settings(work.settings)
-                self._apply_export(work.export)
+                self.export = self._restore_export(work.export)
+                if alternative is not None:
+                    self._alternative_export = self._restore_export(work.alternative_export)
                 self.saved = work.saved
 
     # -- analyse -----------------------------------------------------------
@@ -252,12 +267,26 @@ class Session:
             job.phase = Message('server.extracting_audio_features')
             features = extract(source, frame_s=params.frame_s)
         job.phase = Message('server.detecting_tracks')
-        found = analyze(source, params, features=features)
+        # L'extraction du WAV, de loin la plus coûteuse, est partagée.
+        # Les deux décodeurs lisent les mêmes trames sans les modifier.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            preview = pool.submit(analyze, source, params, features=features, preview=True)
+            found = analyze(source, params, features=features)
+            try:
+                alternative = preview.result()
+            except Exception:
+                # La Preview est facultative. Une panne de ce décodeur ne
+                # doit pas faire perdre le résultat de l'analyse classique.
+                logging.exception("Échec de la détection spectrale")
+                alternative = None
 
         with self._lock:
             if self.audio_id != audio_id:
                 raise SessionError(Message('server.the_concert_changed_during_analysis'))
             self.analysis = found
+            self._alternative = alternative
+            self._alternative_history.clear()
+            self._alternative_export = dict(DEFAULT_EXPORT)
             self.features = features
             self.duration = found.duration
             self.levels = features.rms_db
@@ -267,6 +296,20 @@ class Session:
             self.history.clear()  # une nouvelle analyse rend l'historique caduc
             self.touch()
         return self.state()
+
+    def select_detection(self, method: str, audio_id: int) -> dict:
+        """Bascule sans recalcul. Les numéros de piste dépendent du découpage."""
+        with self._lock:
+            if (audio_id != self.audio_id or method not in ("classic", "preview")
+                    or self.analysis is None or self._alternative is None):
+                raise SessionError(Message("server.detection_unavailable"))
+            if method != _method(self.analysis):
+                self.analysis, self._alternative = self._alternative, self.analysis
+                self.history, self._alternative_history = self._alternative_history, self.history
+                self.export, self._alternative_export = self._alternative_export, self.export
+                self.warnings = list(self.analysis.params.get("warnings", []))
+                self.touch()
+            return self.state()
 
     # -- édition -----------------------------------------------------------
 
@@ -572,6 +615,8 @@ class Session:
             if self.analysis is None or self.source is None:
                 return None
             work = project.Project(analysis=self.analysis,
+                                   alternative=self._alternative,
+                                   alternative_export=self._alternative_export,
                                    settings=dict(self.settings),
                                    export=dict(self.export))
             try:
@@ -650,28 +695,30 @@ class Session:
             raise SessionError(Message('server.this_file_is_not_an_image'))
         return target.read_bytes(), kind
 
-    def _apply_export(self, saved: dict) -> None:
+    def _restore_export(self, saved: dict) -> dict:
         """Retrouve la destination et la forme du dernier export.
 
         C'est la moitié du travail de reprise : refaire le même export au même
         endroit est le geste qui suit presque toujours la reprise. Les quatre
         cases de sortie font exception — voir `NOT_REMEMBERED`.
         """
+        restored = dict(DEFAULT_EXPORT)
         for name in DEFAULT_EXPORT:
             if name in saved and name not in NOT_REMEMBERED:
-                self.export[name] = saved[name]
+                restored[name] = saved[name]
         # Un travail enregistré avant que la vidéo ait son propre fondu n'en
         # porte qu'un : il valait alors pour les deux sorties, et le laisser
         # retomber à zéro retirerait sans le dire un enchaînement voulu.
         if "video_crossfade" not in saved and "crossfade" in saved:
-            self.export["video_crossfade"] = saved["crossfade"]
+            restored["video_crossfade"] = saved["crossfade"]
         # Un travail repris rapporte ses fonds : ils doivent redevenir
         # affichables, sinon la fenêtre d'export les listerait sans vignette.
-        images = list(self.export.get("images") or [])
-        montage = self.export.get("video_montage")
+        images = list(restored.get("images") or [])
+        montage = restored.get("video_montage")
         if isinstance(montage, dict) and montage.get("library"):
             images.extend(montage["library"])
         self.allow_image(images)
+        return restored
 
     def update_settings(self, wanted: dict) -> dict:
         clean: dict[str, float | int] = {}
@@ -723,6 +770,13 @@ class Session:
             }
             if analysis is None:
                 return payload
+            if self._alternative is not None and _method(self._alternative) != _method(analysis):
+                payload["comparison"] = {
+                    "active": _method(analysis),
+                    _method(analysis): _summary(analysis),
+                    _method(self._alternative): _summary(self._alternative),
+                    "differences": _differences(analysis, self._alternative),
+                }
             numbers = analysis.track_numbers()
             payload["segments"] = [{
                 "index": index,
@@ -743,6 +797,33 @@ class Session:
                 "confidence": track.confidence,
             } for track in analysis.tracks]
             return payload
+
+
+def _method(analysis: Analysis) -> str:
+    return "preview" if analysis.params.get("method") == PREVIEW_METHOD else "classic"
+
+
+def _summary(analysis: Analysis) -> dict:
+    gaps = [s for s in analysis.segments if s.kind == GAP]
+    return {"tracks": len(analysis.music_runs()), "gaps": len(gaps),
+            "removed": round(sum(s.duration for s in gaps), 3)}
+
+
+def _differences(first: Analysis, second: Analysis) -> list[list[float]]:
+    """Intervalles conservés dans un seul des deux découpages, après édition."""
+    differences: list[list[float]] = []
+    i = j = 0
+    while i < len(first.segments) and j < len(second.segments):
+        a, b = first.segments[i], second.segments[j]
+        start, end = max(a.start, b.start), min(a.end, b.end)
+        if a.kind != b.kind and start < end:
+            differences.append([start, end])
+        if a.end <= b.end:
+            i += 1
+        if b.end <= a.end:
+            j += 1
+    return differences
+
 
 def _number(value, fallback: float) -> float:
     """Relit un réglage JSON, y compris dans les anciens formats textuels."""

@@ -5,6 +5,7 @@
   import { session } from '../lib/session.svelte'
   import { paint, palette, slice, surface, type Palette } from '../lib/wave'
   import { hms } from '../lib/format'
+  import Playhead from './Playhead.svelte'
 
   const HEIGHT = 50
 
@@ -46,13 +47,6 @@
       Math.max(2, Math.round(right - left) - 1),
       HEIGHT - 1,
     )
-
-    // Tête de lecture globale
-    const x = (session.playhead / duration) * canvas.clientWidth
-    context.fillStyle = colours.halo
-    context.fillRect(x - 2, 0, 4, HEIGHT)
-    context.fillStyle = colours.cursor
-    context.fillRect(x - 1, 0, 2, HEIGHT)
   }
 
   function moment(event: MouseEvent): number {
@@ -76,7 +70,6 @@
     void session.segments
     void session.viewStart
     void session.viewSpan
-    void session.playhead
     void width
     draw()
   })
@@ -99,12 +92,14 @@
       <span>{t('ui.click_to_move_the_detail_view')}</span>
     </span>
   </header>
-  <canvas
-    bind:this={canvas}
-    style="height:{HEIGHT}px"
-    onclick={onClick}
-    aria-label={t('ui.concert_overview')}
-  ></canvas>
+  <div class="waveform" style="height:{HEIGHT}px">
+    <canvas
+      bind:this={canvas}
+      onclick={onClick}
+      aria-label={t('ui.concert_overview')}
+    ></canvas>
+    <Playhead start={0} span={session.duration} />
+  </div>
 </section>
 
 <style>
@@ -133,12 +128,18 @@
     gap: 8px;
   }
 
+  .waveform {
+    position: relative;
+    overflow: hidden;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+  }
+
   canvas {
     display: block;
     width: 100%;
-    border-radius: 6px;
+    height: 100%;
     cursor: crosshair;
-    border: 1px solid var(--border-subtle);
   }
 </style>
 

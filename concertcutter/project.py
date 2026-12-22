@@ -63,6 +63,9 @@ class Project:
     settings: dict = field(default_factory=dict)
     export: dict = field(default_factory=dict)
     saved: str = ""
+    # L'analyse active reste lisible par les versions précédentes.
+    alternative: Analysis | None = None
+    alternative_export: dict = field(default_factory=dict)
 
     @property
     def source(self) -> Path:
@@ -83,6 +86,9 @@ class Project:
             "settings": self.settings,
             "export": self.export,
         }
+        if self.alternative is not None:
+            payload["alternative"] = asdict(self.alternative)
+            payload["alternative_export"] = self.alternative_export
         # Écriture par un fichier voisin puis remplacement : la sauvegarde
         # automatique passe toutes les deux secondes, et une coupure au milieu
         # laisserait un JSON tronqué à la place du travail de la soirée.
@@ -121,11 +127,15 @@ def read(path: str | Path) -> Project:
         raise Unreadable(Message('server.value_does_not_contain_segmentation_data', p0=str(path.name)))
     try:
         analysis = Analysis.from_payload(body)
+        other = payload.get("alternative") if payload.get("format") == FORMAT else None
+        alternative = Analysis.from_payload(other) if isinstance(other, dict) else None
     except (TypeError, ValueError) as error:
         raise Unreadable(Message('server.value_invalid_segmentation_data_value', p0=str(path.name), p1=str(error))) from error
 
     return Project(
         analysis=analysis,
+        alternative=alternative,
+        alternative_export=dict(payload.get("alternative_export") or {}),
         settings=dict(payload.get("settings") or {}),
         export=dict(payload.get("export") or {}),
         saved=str(payload.get("saved") or ""),

@@ -11,7 +11,7 @@ import { t } from './i18n.svelte'
 
 import {
   api, follow, ApiError, type Job, type Segment, type State, type UpdateInfo,
-  type VideoMontageConfig,
+  type DetectionMethod, type VideoMontageConfig,
 } from './api'
 
 export const MIN_VIEW_S = 4
@@ -59,6 +59,9 @@ class Session {
       ce que dit le serveur. Il ne survit pas à un rechargement de la page,
       et c'est la limite : ce qu'on protège, c'est la séance en cours. */
   montageDraft = $state<{ config: VideoMontageConfig; dir: string } | null>(null)
+  private alternativeDraft: typeof this.montageDraft = null
+  switching = $state(false)
+  private pendingEdit: Promise<boolean> | null = null
 
   screen = $state<'empty' | 'main' | 'options'>('empty')
   theme = $state<'dark' | 'light'>('dark')
@@ -240,6 +243,7 @@ class Session {
       this.zoomed = this.pinned = this.framed = false
       this.envelope = new Float32Array(0)
       this.montageDraft = null
+      this.alternativeDraft = null
       if (this.audio) {
         this.audio.src = api.audioUrl(found.audioId)
         this.audio.load()
@@ -331,8 +335,47 @@ class Session {
       this.envelope = new Float32Array(0)
       await this.refresh()
       this.showFirstTrack()
-      this.note(t('count.found', { count: this.counts.tracks }))
+      this.note(this.state?.comparison
+        ? t('count.found', { count: this.counts.tracks })
+        : t('detection.preview_failed'))
     })
+  }
+
+  async selectDetection(method: DetectionMethod): Promise<void> {
+    const state = this.state
+    if (!state?.comparison || method === state.comparison.active || this.switching) return
+    this.switching = true
+    try {
+      // Le clic peut aussi valider le titre de la version qu'on quitte.
+      if (this.pendingEdit && !(await this.pendingEdit)) return
+      const found = await api.selectDetection(method, state.audioId)
+      if (this.state?.audioId !== state.audioId) return
+      const current = this.segment
+      const at = !current || (this.playhead >= current.start && this.playhead < current.end)
+        ? this.playhead : (current.start + current.end) / 2
+      const index = found.segments.findIndex(s => s.start <= at && at < s.end)
+      // Garder le zoom et la lecture au même instant pour comparer les bords.
+      this.selected = index < 0 ? Math.max(0, found.segments.length - 1) : index
+      this.loop = null
+      const draft = this.montageDraft
+      this.montageDraft = this.alternativeDraft
+      this.alternativeDraft = draft
+      this.adopt(found)
+    } catch (failure) {
+      this.note(message(failure))
+    } finally {
+      this.switching = false
+    }
+  }
+
+  nextDifference(): void {
+    const spans = this.state?.comparison?.differences
+    if (!spans?.length) return
+    const [start, end] = spans.find(([from]) => from > this.playhead) ?? spans[0]
+    this.loop = null
+    this.seek(start)
+    this.viewSpan = Math.min(this.duration, end - start + 8)
+    this.pan(start - 4)
   }
 
   // -- édition ------------------------------------------------------------
@@ -345,7 +388,17 @@ class Session {
       redire ce que le tracé venait de montrer. Elle ne sert plus qu'à ce que
       l'écran ne peut pas dire — voir `note`. Un refus, lui, parle toujours :
       c'est le seul cas où rien ne bouge à l'écran. */
-  async edit(body: Record<string, unknown>): Promise<boolean> {
+  edit(body: Record<string, unknown>): Promise<boolean> {
+    if (this.switching) return Promise.resolve(false)
+    const work = this.applyEdit(body)
+    this.pendingEdit = work
+    void work.finally(() => {
+      if (this.pendingEdit === work) this.pendingEdit = null
+    })
+    return work
+  }
+
+  private async applyEdit(body: Record<string, unknown>): Promise<boolean> {
     try {
       this.adopt(await api.edit(body))
       return true

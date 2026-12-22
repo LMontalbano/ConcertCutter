@@ -65,8 +65,10 @@
       aria-valuenow={session.playhead}
     >
       <div class="bar-track">
-        <div class="bar-fill" style="width:{share * 100}%"></div>
-        <div class="knob" style="left:{share * 100}%"></div>
+        <div class="bar-fill" style:transform="scaleX({share})"></div>
+        <div class="position" style:transform="translateX({share * 100}%)">
+          <div class="knob"></div>
+        </div>
       </div>
     </div>
 
@@ -162,6 +164,8 @@
   .bar-wrapper {
     flex: 1;
     height: 32px;
+    overflow: clip;
+    overflow-clip-margin: 12px;
     display: flex;
     align-items: center;
     cursor: pointer;
@@ -184,9 +188,14 @@
     border-radius: 4px;
   }
 
-  .bar-fill {
+  .bar-fill, .position {
     position: absolute;
-    inset: 0 auto 0 0;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .bar-fill {
+    transform-origin: left;
     border-radius: 3px;
     background: var(--accent);
     box-shadow: 0 0 8px var(--accent-soft);

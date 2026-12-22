@@ -142,6 +142,14 @@ def main(wav: Path) -> int:
         ok &= check(f"des morceaux sont trouvés ({tracks})", tracks > 0)
         ok &= check("les descripteurs sont gardés pour le recalage",
                     state["hasFeatures"])
+        ok &= check("la détection classique est active", state["comparison"]["active"] == "classic")
+        preview = client.post("/api/detection", {"method": "preview", "audioId": state["audioId"]})
+        ok &= check("la Preview est disponible sans réanalyse",
+                    preview["comparison"]["active"] == "preview"
+                    and len(preview["tracks"]) == state["comparison"]["preview"]["tracks"])
+        classic = client.post("/api/detection", {"method": "classic", "audioId": state["audioId"]})
+        ok &= check("le retour au classique conserve les coupes",
+                    classic["segments"] == state["segments"])
 
         print("\nÉdition : les mêmes règles qu'en local, à travers HTTP")
         first = state["segments"][0]

@@ -13,7 +13,6 @@ export interface Palette {
   gapBed: string
   handle: string
   handleActive: string
-  cursor: string
   onHandle: string
   halo: string
   veil: string
@@ -33,7 +32,6 @@ export function palette(): Palette {
     gapBed: read('--wave-gap-bed'),
     handle: read('--handle'),
     handleActive: read('--handle-active') || read('--accent'),
-    cursor: read('--cursor') || (theme === 'dark' ? '#ffffff' : '#0f172a'),
     onHandle: read('--on-ink'),
     halo: read('--cursor-halo') || read('--surface'),
     veil: read('--ribbon-veil'),
@@ -216,38 +214,6 @@ export function silhouette(
     out[column] = BODY + (1 - BODY) * Math.sqrt(Math.max(0, share))
   }
   return out
-}
-
-export function drawCursor(
-  context: CanvasRenderingContext2D,
-  x: number,
-  height: number,
-  colours: Palette,
-): void {
-  // Liseré halo sous le trait pour détacher la tête de lecture
-  context.fillStyle = colours.halo
-  context.fillRect(x - 2, 0, 4, height)
-
-  // Marqueur triangulaire en tête avec halo
-  context.beginPath()
-  context.moveTo(x - 5, 0)
-  context.lineTo(x + 5, 0)
-  context.lineTo(x, 7)
-  context.closePath()
-  context.fillStyle = colours.halo
-  context.fill()
-
-  // Trait blanc principal
-  context.fillStyle = colours.cursor
-  context.fillRect(x - 1, 0, 2, height)
-
-  context.beginPath()
-  context.moveTo(x - 3.5, 0)
-  context.lineTo(x + 3.5, 0)
-  context.lineTo(x, 5.5)
-  context.closePath()
-  context.fillStyle = colours.cursor
-  context.fill()
 }
 
 /** Poignées de découpe interactives */

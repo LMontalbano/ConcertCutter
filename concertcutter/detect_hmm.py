@@ -32,6 +32,8 @@ from .segment import GAP, MUSIC, Analysis, Segment
 from .spectral import SpectralFeatures, extract
 
 MIN_SEPARATION_DB = 6.0
+CLASSIC_METHOD = "gmm-hmm-v1"
+PREVIEW_METHOD = "spectral-hmm-v2-preview"
 
 
 @dataclass
@@ -52,6 +54,8 @@ def analyze(
     path: str | Path,
     params: HmmParams | None = None,
     features: SpectralFeatures | None = None,
+    *,
+    preview: bool = False,
 ) -> Analysis:
     params = params or HmmParams()
     info = probe(path)
@@ -64,6 +68,8 @@ def analyze(
     modes = gmm.fit(level)
     log_transition = hmm.transition_matrix(params.stay_prob)
     log_emissions = modes.log_likelihoods(level)
+    if preview:
+        log_emissions = _spectral_emissions(feats, level, modes, log_emissions)
 
     path_states = hmm.viterbi(log_emissions, log_transition)
     confidences = hmm.posterior(log_emissions, log_transition)
@@ -72,7 +78,10 @@ def analyze(
     runs = to_runs(mask)
     runs = absorb_short(runs, label=False, min_len=params.min_gap_s * feats.fps)
     runs = absorb_short(runs, label=True, min_len=params.min_song_s * feats.fps)
-    runs = _refine_boundaries(runs, level, modes, feats.fps, params)
+    # Sur des applaudissements aussi forts que la musique, la pente du
+    # volume n'indique plus la coupe. Garder la transition du score combiné.
+    if not preview:
+        runs = _refine_boundaries(runs, level, modes, feats.fps, params)
     # Le recalage déplace les bords et peut donc raccourcir un segment sous le
     # minimum qu'on venait d'imposer : on réapplique les contraintes après coup.
     runs = absorb_short(runs, label=False, min_len=params.min_gap_s * feats.fps)
@@ -81,7 +90,8 @@ def analyze(
     warnings: list[str] = []
     if params.expected_tracks:
         runs, notes = _enforce_track_count(
-            runs, level, modes, feats.fps, params.expected_tracks
+            runs, level, modes, feats.fps, params.expected_tracks,
+            gap_evidence=-log_emissions[:, 1] if preview else None,
         )
         warnings.extend(notes)
 
@@ -100,7 +110,7 @@ def analyze(
         segments=segments,
         params={
             **asdict(params),
-            "method": "gmm-hmm-v1",
+            "method": PREVIEW_METHOD if preview else CLASSIC_METHOD,
             "mode_gap_db": round(modes.mu_low, 2),
             "mode_music_db": round(modes.mu_high, 2),
             "separation_db": round(modes.separation_db, 2),
@@ -109,6 +119,44 @@ def analyze(
     )
     found.assign_numbers()
     return found
+
+
+def _spectral_emissions(
+    feats: SpectralFeatures, level: np.ndarray, modes: gmm.TwoModes, emissions: np.ndarray
+) -> np.ndarray:
+    """Score par trame de la Preview, positif pour la musique.
+
+    Seul l'écart entre les deux log-vraisemblances compte pour le HMM.
+    Le borner permet à plusieurs indices spectraux concordants de corriger
+    même une décision très sûre du volume. Les poids sont heuristiques.
+    """
+    score = np.clip(emissions[:, 1] - emissions[:, 0], -2.0, 2.0)
+    drop = modes.mu_high - level
+    # Une prise compressée peut donner deux modes presque identiques.
+    # Ne pas retirer la moitié du concert sur quelques dB de différence.
+    score = np.maximum(score, np.clip((MIN_SEPARATION_DB - drop) / 2, -2, 1))
+
+    # Une ovation peut saturer le micro. Chercher un bruit large bande
+    # ou un public diffus concentré dans la bande de présence. Le premier
+    # critère reste disponible en mono ou sur un ancien cache sans chroma.
+    noisy = (feats.flatness > 0.12) & (feats.bass_ratio < 0.15)
+    bright = (feats.bass_ratio < 0.04) & (feats.presence_ratio > 0.45)
+    diffuse = feats.correlation < 0.6
+    if feats.has_chroma:
+        # Le chroma est normalisé L2. Un pic qui persiste d'une trame à
+        # l'autre protège les notes tenues, y compris dans une intro douce.
+        peak = feats.chroma.max(axis=1)
+        similarity = np.sum(feats.chroma[1:] * feats.chroma[:-1], axis=1)
+        continuity = np.maximum(np.r_[0, similarity], np.r_[similarity, 0])
+        sustained = (peak > 0.7) & (continuity > 0.85)
+        # Le lissage déborde sur les trames de part et d'autre d'un silence.
+        audible = feats.rms_db > modes.mu_high - 24
+        tonal = sustained & (feats.flatness < 0.01) & audible
+        score[tonal] = np.maximum(score[tonal], 1.5)
+        diffuse = diffuse | (peak < 0.6)
+    score[noisy | (bright & diffuse)] = -2.0
+    score[feats.rms_db < -100] = -2.0
+    return np.column_stack((np.zeros(len(score)), score))
 
 
 def refine_boundary(level_db, fps: float, moment: float, entering_music: bool,
@@ -213,7 +261,7 @@ def _gap_score(start, stop, level, modes, fps) -> float:
     return max(depth, 0.0) * min(duration, 60.0)
 
 
-def _enforce_track_count(runs, level, modes, fps, expected: int):
+def _enforce_track_count(runs, level, modes, fps, expected: int, gap_evidence=None):
     """Ramène le nombre de morceaux à `expected` en supprimant les blancs faibles.
 
     L'utilisateur connaît presque toujours sa setlist ; c'est l'information la
@@ -227,9 +275,15 @@ def _enforce_track_count(runs, level, modes, fps, expected: int):
     def track_count(items) -> int:
         return sum(1 for _, _, is_music in items if is_music)
 
+    def strength(start, stop):
+        if gap_evidence is None:
+            return _gap_score(start, stop, level, modes, fps)
+        # La profondeur seule éliminerait en premier les ovations fortes.
+        return float(np.mean(gap_evidence[start:stop])) * min((stop - start) / fps, 60)
+
     while track_count(working) > expected:
         candidates = [
-            (index, _gap_score(start, stop, level, modes, fps))
+            (index, strength(start, stop))
             for index, (start, stop, is_music) in enumerate(working)
             if not is_music and 0 < index < len(working) - 1
         ]
